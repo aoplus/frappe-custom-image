@@ -1,34 +1,97 @@
-﻿name: Build Frappe Custom Image
+# ============================================================
+# GitHub Actions: Build multi-arch Frappe custom image
+# Supports: linux/amd64 + linux/arm64
+# Triggered: push to main, or manually via workflow_dispatch
+# ============================================================
+
+name: Build Multi-Arch Frappe Image
+
 on:
   push:
     branches: [main]
+    paths:
+      - 'apps.json'
+      - '.github/workflows/build-multiarch.yml'
   workflow_dispatch:
+    inputs:
+      frappe_branch:
+        description: 'Frappe/ERPNext branch'
+        default: 'version-16'
+        required: true
+
+env:
+  FRAPPE_BRANCH: ${{ github.event.inputs.frappe_branch || 'version-16' }}
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/frappe-custom
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v3
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ARM64 emulation support
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: linux/amd64,linux/arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          platforms: linux/amd64,linux/arm64
 
       - name: Login to Docker Hub
-        uses: docker/login-action@v2
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Clone frappe_docker
-        run: git clone https://github.com/frappe/frappe_docker
-
-      - name: Build and Push Image
+      # Validate + encode apps.json as base64 (required by frappe_docker Containerfile)
+      - name: Encode apps.json
+        id: encode
         run: |
-          export APPS_JSON_BASE64=$(base64 -w 0 apps.json)
-          cd frappe_docker
-          docker build \
-            --build-arg=FRAPPE_PATH=https://github.com/frappe/frappe \
-            --build-arg=FRAPPE_BRANCH=version-16 \
-            --build-arg=PYTHON_VERSION=3.11.9 \
-            --build-arg=NODE_VERSION=18.20.4 \
-            --build-arg=APPS_JSON_BASE64=$APPS_JSON_BASE64 \
-            --tag=${{ secrets.DOCKERHUB_USERNAME }}/frappe-custom:v16 \
-            --file=images/layered/Containerfile .
-          docker push ${{ secrets.DOCKERHUB_USERNAME }}/frappe-custom:v16
+          # Strip BOM if present
+          sed -i 's/^\xef\xbb\xbf//' apps.json
+          # Validate
+          python3 -c "
+          import json
+          data = json.load(open('apps.json'))
+          apps = [a['url'].split('/')[-1] for a in data]
+          print(f'Apps validated: {apps}')
+          "
+          # Base64 encode (no line wraps)
+          B64=$(base64 -w 0 apps.json)
+          echo "apps_json_b64=$B64" >> $GITHUB_OUTPUT
+          echo "Encoded successfully"
+
+      - name: Clone frappe_docker
+        run: |
+          git clone --depth 1 https://github.com/frappe/frappe_docker.git
+
+      # Build both amd64 and arm64 in one push
+      # arm64 via QEMU emulation — expect ~30-45 min total build time
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v5
+        with:
+          context: frappe_docker
+          file: frappe_docker/images/layered/Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:v16
+            ${{ env.IMAGE_NAME }}:v16-${{ github.sha }}
+          build-args: |
+            FRAPPE_PATH=https://github.com/frappe/frappe
+            FRAPPE_BRANCH=${{ env.FRAPPE_BRANCH }}
+            APPS_JSON_BASE64=${{ steps.encode.outputs.apps_json_b64 }}
+          # GitHub Actions cache - speeds up re-builds significantly
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Confirm both platforms are in the manifest
+      - name: Verify multi-arch manifest
+        run: |
+          echo "Verifying manifest includes both platforms..."
+          docker buildx imagetools inspect ${{ env.IMAGE_NAME }}:v16 | grep -E "Platform|Digest"
